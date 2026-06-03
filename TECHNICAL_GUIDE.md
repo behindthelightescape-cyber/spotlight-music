@@ -566,6 +566,89 @@ checkForUpdate() / checkForUpdateManually()
 
 1. 更新 `MainActivity.kt` 頂部 `APP_VERSION`
 2. 更新 `app/build.gradle.kts` 的 `versionCode`（+1）與 `versionName`
-3. `./gradlew assembleRelease` 建構 release APK
-4. 在 GitHub repo 建立對應版本 Tag 的 Release，上傳 APK（檔名必須為 `app-release.apk`）
-5. 更新 GitHub repo 根目錄的 `version.json`，指向新版本號與下載 URL
+3. 更新 `TECHNICAL_GUIDE.md` 頂部版本號與日期
+4. `./gradlew assembleRelease` 建構 release APK
+5. 在 GitHub repo 建立對應版本 Tag 的 Release，上傳 APK（檔名必須為 `app-release.apk`）
+6. 更新 GitHub repo **根目錄**的 `version.json`，指向新版本號與下載 URL（注意：不是 `github-repo/version.json`）
+
+---
+
+## 14. 線上音樂庫系統
+
+App 可透過 `hub.spotlightlarp.com` 與雲端音樂庫雙向同步。
+
+### 常數
+
+```kotlin
+private val CLOUD_CATALOG_URL = "https://hub.spotlightlarp.com/api/spotlight/audio/catalog"
+```
+
+### 雲端資料模型
+
+```kotlin
+data class CloudBgm(val song_id, name, url, format, file_size, auto_next, use_specific_volume, volume, song_order)
+data class CloudSfx(val song_id, name, url, format, file_size, icon, song_order)
+data class CloudScene(val id, title, description, bgm: List<CloudBgm>, sfx: List<CloudSfx>)
+data class CloudScript(val id, name, description, scenes: List<CloudScene>)
+data class CloudCatalogResponse(val success, scripts: List<CloudScript>)
+```
+
+### 下載流程（App ← 雲端）
+
+入口：備份中心 →「☁ 線上音樂庫下載」→ `showOnlineLibraryDialog()`
+
+```
+showOnlineLibraryDialog()
+  └─ GET CLOUD_CATALOG_URL → 解析 CloudCatalogResponse
+      └─ 顯示劇本清單（勾選）→ 「下載選取的劇本」
+          └─ downloadCloudScripts(selected)
+              ├─ 逐一 HttpURLConnection 下載音檔 → filesDir/audio/
+              ├─ song_id → local path cache（同一首只下載一次）
+              ├─ 轉換為 Script/Scene/AudioItem 資料結構
+              └─ merge 進 scripts（以 id 為基準，已有則覆蓋）→ saveData() → renderUI()
+```
+
+### 發布流程（App → 雲端）
+
+入口：劇本選單（⋮）→「☁ 發布到雲端」→ `showPublishScriptDialog()` → `publishScript()`
+
+```
+publishScript(script)
+  ├─ 1. 逐一上傳有效音檔
+  │      POST /api/spotlight/audio/upload（multipart）
+  │      → 取得 cloud song_id，建立 audioItem.id → cloud song_id map
+  ├─ 2. 組裝劇本結構 JSON（scenes + bgm/sfx 以 cloud song_id 對應）
+  └─ 3. POST /api/spotlight/audio/publish
+         → 雲端 upsert cloud_scripts，重建 cloud_scenes + cloud_scene_songs
+```
+
+**注意：**
+- 音檔遺失（`isAudioFileValid()` 為 false）的項目自動跳過
+- 同一音檔（相同 uriString）只上傳一次，透過 `cloudIdMap` cache
+- `publishScript()` 覆蓋雲端同 id 劇本（刪除舊幕次再重建）
+
+### Vercel 後台管理（hub.spotlightlarp.com）
+
+路徑：`/admin/spotlight/audio-library`
+
+三欄結構：劇本 → 幕次 → BGM/SFX，對應 App 的 Script → Scene → AudioItem。
+
+| API 端點 | 說明 |
+|---|---|
+| `GET /api/spotlight/audio/catalog` | 公開，App 讀取完整劇本結構 |
+| `POST /api/spotlight/audio/upload` | 上傳單一音檔到 Supabase Storage |
+| `POST /api/spotlight/audio/publish` | App 發布整本劇本（upsert） |
+| `POST /api/spotlight/audio/scripts` | 建立劇本 |
+| `DELETE /api/spotlight/audio/scripts/[id]` | 刪除劇本（cascade） |
+| `POST /api/spotlight/audio/scenes` | 建立幕次 |
+| `DELETE /api/spotlight/audio/scenes/[id]` | 刪除幕次（cascade） |
+| `POST /api/spotlight/audio/scene-songs` | 加入歌曲到幕次 |
+| `PATCH /api/spotlight/audio/scene-songs/[id]` | 更新排序/autoNext/icon |
+| `DELETE /api/spotlight/audio/scene-songs/[id]` | 從幕次移除歌曲 |
+| `DELETE /api/spotlight/audio/[id]` | 永久刪除音檔（含 Storage）|
+
+**Supabase 表格：**
+- `spotlight_audio_catalog` — 音檔池
+- `cloud_scripts` — 雲端劇本
+- `cloud_scenes` — 雲端幕次（FK → cloud_scripts，cascade）
+- `cloud_scene_songs` — 幕次歌曲（FK → cloud_scenes，cascade）
