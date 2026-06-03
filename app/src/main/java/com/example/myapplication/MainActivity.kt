@@ -131,7 +131,7 @@ data class CloudCatalogResponse(
 
 class MainActivity : AppCompatActivity() {
 
-    private val APP_VERSION = "v4.3.0"
+    private val APP_VERSION = "v4.4.0"
     private val MAX_SFX_PER_SCENE = 20   // SFX 格子上限，防止大量 View 拖垮老手機
     private var logoResId: Int = 0   // 快取 logo drawable ID，避免每次 render 都做 reflection lookup
     // --- 核心變數 ---
