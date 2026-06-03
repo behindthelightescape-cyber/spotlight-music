@@ -525,8 +525,8 @@ UPDATE_CHECK_URL = "https://raw.githubusercontent.com/behindthelightescape-cyber
 `version.json` 格式：
 ```json
 {
-  "version": "v4.3.0",
-  "url": "https://github.com/behindthelightescape-cyber/spotlight-music/releases/download/v4.3.0/app-release.apk",
+  "version": "v4.4.0",
+  "url": "https://github.com/behindthelightescape-cyber/spotlight-music/releases/download/v4.4.0/app-release.apk",
   "changelog": "更新內容說明"
 }
 ```
