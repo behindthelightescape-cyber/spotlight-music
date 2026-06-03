@@ -131,7 +131,7 @@ data class CloudCatalogResponse(
 
 class MainActivity : AppCompatActivity() {
 
-    private val APP_VERSION = "v4.4.0"
+    private val APP_VERSION = "v4.5.0"
     private val MAX_SFX_PER_SCENE = 20   // SFX 格子上限，防止大量 View 拖垮老手機
     private var logoResId: Int = 0   // 快取 logo drawable ID，避免每次 render 都做 reflection lookup
     // --- 核心變數 ---
@@ -1518,6 +1518,19 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(statusText)
 
+        // 搜尋欄
+        val searchInput = EditText(this).apply {
+            hint = "🔍 搜尋劇本..."
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            background = createBg(Colors.BG_CARD, 30f)
+            setPadding(40, 25, 40, 25)
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 20 }
+            visibility = View.GONE
+        }
+        container.addView(searchInput)
+
         val listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1571,56 +1584,85 @@ class MainActivity : AppCompatActivity() {
                 cloudScripts = response.scripts
 
                 withContext(Dispatchers.Main) {
-                    listContainer.removeAllViews()
                     if (cloudScripts.isEmpty()) {
                         statusText.text = "目前線上沒有劇本"
                         return@withContext
                     }
-                    statusText.text = "選擇要下載的劇本（共 ${cloudScripts.size} 個）"
 
-                    cloudScripts.forEach { cs ->
-                        val alreadyOwned = scripts.any { it.id == cs.id }
-                        val row = LinearLayout(this@MainActivity).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            setPadding(0, 20, 0, 20)
-                            gravity = Gravity.CENTER_VERTICAL
+                    fun renderList(keyword: String) {
+                        val filtered = if (keyword.isBlank()) cloudScripts
+                            else cloudScripts.filter { it.name.contains(keyword, ignoreCase = true) }
+
+                        listContainer.removeAllViews()
+                        statusText.text = if (keyword.isBlank())
+                            "選擇要下載的劇本（共 ${cloudScripts.size} 個）"
+                        else
+                            "搜尋結果：${filtered.size} / ${cloudScripts.size} 個"
+
+                        if (filtered.isEmpty()) {
+                            listContainer.addView(TextView(this@MainActivity).apply {
+                                text = "找不到符合的劇本"
+                                setTextColor(Color.GRAY)
+                                gravity = Gravity.CENTER
+                                setPadding(0, 40, 0, 40)
+                            })
+                            return
                         }
-                        val cb = CheckBox(this@MainActivity).apply {
-                            isChecked = selectedIds.contains(cs.id)
-                            buttonTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6366F1"))
-                            setOnCheckedChangeListener { _, checked ->
-                                if (checked) selectedIds.add(cs.id) else selectedIds.remove(cs.id)
-                                downloadBtn.isEnabled = selectedIds.isNotEmpty()
-                                downloadBtn.alpha = if (selectedIds.isNotEmpty()) 1f else 0.5f
+
+                        filtered.forEach { cs ->
+                            val alreadyOwned = scripts.any { it.id == cs.id }
+                            val row = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                setPadding(0, 20, 0, 20)
+                                gravity = Gravity.CENTER_VERTICAL
                             }
+                            val cb = CheckBox(this@MainActivity).apply {
+                                isChecked = selectedIds.contains(cs.id)
+                                buttonTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6366F1"))
+                                setOnCheckedChangeListener { _, checked ->
+                                    if (checked) selectedIds.add(cs.id) else selectedIds.remove(cs.id)
+                                    downloadBtn.isEnabled = selectedIds.isNotEmpty()
+                                    downloadBtn.alpha = if (selectedIds.isNotEmpty()) 1f else 0.5f
+                                }
+                            }
+                            val info = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                                setPadding(20, 0, 0, 0)
+                            }
+                            info.addView(TextView(this@MainActivity).apply {
+                                text = cs.name
+                                textSize = 15f
+                                setTextColor(if (alreadyOwned) Color.parseColor("#6366F1") else Color.WHITE)
+                                typeface = Typeface.DEFAULT_BOLD
+                            })
+                            info.addView(TextView(this@MainActivity).apply {
+                                val total = cs.scenes.sumOf { it.bgm.size + it.sfx.size }
+                                text = "${cs.scenes.size} 幕 · $total 首音檔${if (alreadyOwned) "（已擁有，下載將覆蓋）" else ""}"
+                                textSize = 12f
+                                setTextColor(Color.GRAY)
+                            })
+                            row.addView(cb)
+                            row.addView(info)
+                            listContainer.addView(row)
+                            listContainer.addView(View(this@MainActivity).apply {
+                                layoutParams = LinearLayout.LayoutParams(-1, 1)
+                                setBackgroundColor(Color.parseColor("#1F2937"))
+                            })
                         }
-                        val info = LinearLayout(this@MainActivity).apply {
-                            orientation = LinearLayout.VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                            setPadding(20, 0, 0, 0)
-                        }
-                        info.addView(TextView(this@MainActivity).apply {
-                            text = cs.name
-                            textSize = 15f
-                            setTextColor(if (alreadyOwned) Color.parseColor("#6366F1") else Color.WHITE)
-                            typeface = Typeface.DEFAULT_BOLD
-                        })
-                        info.addView(TextView(this@MainActivity).apply {
-                            val total = cs.scenes.sumOf { it.bgm.size + it.sfx.size }
-                            text = "${cs.scenes.size} 幕 · $total 首音檔${if (alreadyOwned) "（已擁有，下載將覆蓋）" else ""}"
-                            textSize = 12f
-                            setTextColor(Color.GRAY)
-                        })
-                        row.addView(cb)
-                        row.addView(info)
-
-                        val divider = View(this@MainActivity).apply {
-                            layoutParams = LinearLayout.LayoutParams(-1, 1)
-                            setBackgroundColor(Color.parseColor("#1F2937"))
-                        }
-                        listContainer.addView(row)
-                        listContainer.addView(divider)
                     }
+
+                    // 顯示搜尋欄，初始渲染
+                    searchInput.visibility = View.VISIBLE
+                    renderList("")
+
+                    searchInput.addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                        override fun afterTextChanged(s: android.text.Editable?) {
+                            renderList(s?.toString() ?: "")
+                        }
+                    })
 
                     downloadBtn.setOnClickListener {
                         val toDownload = cloudScripts.filter { selectedIds.contains(it.id) }
