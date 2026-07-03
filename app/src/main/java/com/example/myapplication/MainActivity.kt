@@ -131,7 +131,7 @@ data class CloudCatalogResponse(
 
 class MainActivity : AppCompatActivity() {
 
-    private val APP_VERSION = "v4.5.0"
+    private val APP_VERSION = "v4.6.0"
     private val MAX_SFX_PER_SCENE = 20   // SFX 格子上限，防止大量 View 拖垮老手機
     private var logoResId: Int = 0   // 快取 logo drawable ID，避免每次 render 都做 reflection lookup
     // --- 核心變數 ---
@@ -4960,23 +4960,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePlayerVolume() {
-        // 取得目前 BGM 該有的原始音量 (單曲設定 or 全域推桿)
-        val currentBgm = getCurrentBgmItem()
-        val trackBaseVol = if (currentBgm?.useSpecificVolume == true) {
-            currentBgm.volume
-        } else {
-            bgmVolume
-        }
-
-        // --- 核心邏輯：閃避計算 ---
-        // 如果正在 Ducking，BGM 音量打 3 折 (乘以 0.3)
-        // 如果沒有，就維持原樣 (乘以 1.0)
+        // bgmVolume 在 playMusic() 時若 useSpecificVolume==true 會先被設為 bgm.volume，
+        // 所以這裡直接用 bgmVolume 即可，不需要再讀 currentBgm.volume。
+        // 這樣音量滑桿才能即時生效（之前讀 currentBgm.volume 導致 bgmVolume 被忽略）。
         val duckingFactor = if (isDucking) 0.3f else 1.0f
-
-        // 最終音量 = 基礎音量 * 閃避係數
-        val finalVol = trackBaseVol * duckingFactor
-
-        mediaController?.volume = finalVol
+        mediaController?.volume = bgmVolume * duckingFactor
     }
 
     private fun togglePlay(scriptId: String, sceneIdx: Int, bgmIdx: Int) {
