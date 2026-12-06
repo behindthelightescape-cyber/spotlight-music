@@ -131,7 +131,7 @@ data class CloudCatalogResponse(
 
 class MainActivity : AppCompatActivity() {
 
-    private val APP_VERSION = "v4.6.0"
+    private val APP_VERSION = "v4.7.0"
     private val MAX_SFX_PER_SCENE = 20   // SFX 格子上限，防止大量 View 拖垮老手機
     private var logoResId: Int = 0   // 快取 logo drawable ID，避免每次 render 都做 reflection lookup
     // --- 核心變數 ---
@@ -958,14 +958,27 @@ class MainActivity : AppCompatActivity() {
         return bmp
     }
 
-    private fun getLocalIpAddress(): String? {
+    private fun getLocalIpAddress(): String? = getLocalIpCandidates().firstOrNull()
+
+    /** 所有可能讓同網段手機連進來的 IPv4（WiFi / 熱點優先，排除行動數據、VPN） */
+    private fun getLocalIpCandidates(): List<String> {
         return try {
+            fun rank(name: String) = when {
+                name.startsWith("wlan") || name.startsWith("swlan") ||
+                    name.startsWith("ap") || name.startsWith("softap") -> 0
+                name.startsWith("eth") || name.startsWith("rndis") || name.startsWith("usb") -> 1
+                name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("tun") || name.startsWith("dummy") || name.startsWith("p2p") -> 3
+                else -> 2
+            }
             NetworkInterface.getNetworkInterfaces().toList()
-                .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("ap") }
+                .filter { it.isUp && !it.isLoopback && rank(it.name) < 3 }
+                .sortedBy { rank(it.name) }
                 .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
-                ?.hostAddress
-        } catch (_: Exception) { null }
+                .filter { it is Inet4Address && it.isSiteLocalAddress }
+                .mapNotNull { it.hostAddress }
+                .distinct()
+        } catch (_: Exception) { emptyList() }
     }
 
     private fun collectAudioPathsForScripts(selectedScripts: List<Script>): Set<String> {
@@ -1133,7 +1146,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 val zipFile = buildSelectedScriptsZip(selectedScripts)
                 val port = startZipServer(zipFile)
-                val ip = getLocalIpAddress()
+                val ips = getLocalIpCandidates()
+                val ip = ips.firstOrNull()
                 withContext(Dispatchers.Main) {
                     loadingDialog.dismiss()
                     if (ip == null) {
@@ -1141,7 +1155,7 @@ class MainActivity : AppCompatActivity() {
                         showToast("❌ 無法取得 WiFi IP，請確認已連上 WiFi 或開啟熱點")
                         return@withContext
                     }
-                    showTransferServerDialog(ip, port, selectedScripts.size, zipFile.length())
+                    showTransferServerDialog(ips, port, selectedScripts.size, zipFile.length())
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1152,8 +1166,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showTransferServerDialog(ip: String, port: Int, scriptCount: Int, zipSize: Long) {
-        val address = "$ip:$port"
+    /** POST JSON，回傳 (HTTP 狀態碼, 解析後的 JSON 物件；非 JSON 則為 null) */
+    private fun postJson(url: String, body: Map<String, Any?>): Pair<Int, com.google.gson.JsonObject?> {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.outputStream.use { it.write(Gson().toJson(body).toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.readText() ?: ""
+            val obj = try {
+                com.google.gson.JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            } catch (_: Exception) { null }
+            return code to obj
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun showTransferServerDialog(ips: List<String>, port: Int, scriptCount: Int, zipSize: Long) {
+        val address = "${ips.first()}:$port"
+        // QR 內含所有候選位址，接收端逐一嘗試
+        val qrContent = ips.joinToString(",") { "$it:$port" }
         val sizeMB = String.format("%.1f", zipSize / 1024f / 1024f)
 
         val dialog = AlertDialog.Builder(this).create()
@@ -1179,7 +1217,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 8, 0, 40)
             })
             addView(ImageView(context).apply {
-                setImageBitmap(generateQrBitmap(address, 400))
+                setImageBitmap(generateQrBitmap(qrContent, 400))
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 background = createBg("#FFFFFF", 16f)
                 setPadding(24, 24, 24, 24)
@@ -1355,7 +1393,8 @@ class MainActivity : AppCompatActivity() {
         progressDialog.show()
 
         val publishUrl = CLOUD_CATALOG_URL.replace("/catalog", "/publish")
-        val uploadUrl  = CLOUD_CATALOG_URL.replace("/catalog", "/upload")
+        val uploadUrlApi      = CLOUD_CATALOG_URL.replace("/catalog", "/upload-url")
+        val uploadCompleteApi = CLOUD_CATALOG_URL.replace("/catalog", "/upload-complete")
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -1365,8 +1404,9 @@ class MainActivity : AppCompatActivity() {
                 }.distinctBy { it.uriString }
 
                 val total = allItems.size
-                // audioItem.id → cloud song_id
+                // 音檔路徑 uriString → cloud song_id（同一檔案在多個場景共用同一個 id）
                 val cloudIdMap = mutableMapOf<String, String>()
+                val failedUploads = mutableListOf<String>()
 
                 allItems.forEachIndexed { idx, item ->
                     withContext(Dispatchers.Main) {
@@ -1385,44 +1425,85 @@ class MainActivity : AppCompatActivity() {
                         else -> "audio/mpeg"
                     }
 
-                    val boundary = "----AppBoundary${System.currentTimeMillis()}"
-                    val conn = URL(uploadUrl).openConnection() as HttpURLConnection
-                    conn.requestMethod = "POST"
-                    conn.doOutput = true
-                    conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                    conn.connectTimeout = 30000
-                    conn.readTimeout = 60000
+                    // 三段式直傳：申請預簽名網址 → PUT 到雲端儲存（不經 Vercel，無 4.5MB 限制）→ 完成登記
+                    try {
+                        val fileSize = file.length()
+                        if (fileSize > 50L * 1024 * 1024) {
+                            throw Exception("檔案太大（%.1f MB，上限 50 MB）".format(fileSize / 1048576.0))
+                        }
 
-                    conn.outputStream.use { out ->
-                        val writer = out.bufferedWriter()
-                        // name field
-                        writer.write("--$boundary\r\n")
-                        writer.write("Content-Disposition: form-data; name=\"name\"\r\n\r\n")
-                        writer.write(item.name)
-                        writer.write("\r\n")
-                        writer.flush()
-                        // file field
-                        writer.write("--$boundary\r\n")
-                        writer.write("Content-Disposition: form-data; name=\"file\"; filename=\"${file.name}\"\r\n")
-                        writer.write("Content-Type: $mimeType\r\n\r\n")
-                        writer.flush()
-                        file.inputStream().use { it.copyTo(out) }
-                        writer.write("\r\n--$boundary--\r\n")
-                        writer.flush()
+                        // Step 1：申請上傳許可
+                        val (c1, ticket) = postJson(uploadUrlApi, mapOf(
+                            "name" to item.name, "contentType" to mimeType, "size" to fileSize
+                        ))
+                        if (ticket?.get("success")?.asBoolean != true) {
+                            throw Exception(ticket?.get("message")?.asString ?: "申請上傳失敗（HTTP $c1）")
+                        }
+                        val signedUrl = ticket.get("uploadUrl")?.asString ?: throw Exception("伺服器沒有回傳上傳網址")
+                        val uploadId = ticket.get("uploadId")?.asString ?: throw Exception("伺服器沒有回傳 uploadId")
+
+                        // Step 2：直接 PUT 檔案（串流送出，不整檔載入記憶體）
+                        val put = URL(signedUrl).openConnection() as HttpURLConnection
+                        put.requestMethod = ticket.get("method")?.asString ?: "PUT"
+                        put.doOutput = true
+                        put.connectTimeout = 30000
+                        put.readTimeout = 120000
+                        put.setFixedLengthStreamingMode(fileSize)
+                        val headers = ticket.getAsJsonObject("headers")
+                        if (headers != null) {
+                            headers.entrySet().forEach { (k, v) -> put.setRequestProperty(k, v.asString) }
+                        } else {
+                            put.setRequestProperty("Content-Type", mimeType)
+                        }
+                        put.outputStream.use { out ->
+                            file.inputStream().use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                var sent = 0L
+                                var lastPct = -1
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    sent += n
+                                    val pct = (sent * 100 / fileSize).toInt()
+                                    if (pct != lastPct && pct % 5 == 0) {
+                                        lastPct = pct
+                                        withContext(Dispatchers.Main) {
+                                            progressText.text = "上傳音檔 (${idx + 1}/$total) $pct%\n${item.name}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val putCode = put.responseCode
+                        if (putCode !in 200..299) {
+                            val err = put.errorStream?.bufferedReader()?.readText()?.take(80) ?: ""
+                            put.disconnect()
+                            throw Exception("傳送檔案失敗（HTTP $putCode）$err")
+                        }
+                        put.disconnect()
+
+                        // Step 3：完成登記，取得 song_id
+                        val (c3, done) = postJson(uploadCompleteApi, mapOf("uploadId" to uploadId, "name" to item.name))
+                        val cloudSongId = done?.takeIf { it.get("success")?.asBoolean == true }
+                            ?.getAsJsonObject("item")?.get("id")?.asString
+                            ?: throw Exception(done?.get("message")?.asString ?: "完成登記失敗（HTTP $c3）")
+                        cloudIdMap[item.uriString ?: item.id] = cloudSongId
+                    } catch (e: Exception) {
+                        failedUploads.add("${item.name}：${e.message}")
                     }
+                }
 
-                    val responseCode = conn.responseCode
-                    val responseBody = if (responseCode in 200..299)
-                        conn.inputStream.bufferedReader().readText()
-                    else
-                        conn.errorStream?.bufferedReader()?.readText() ?: ""
-                    conn.disconnect()
-
-                    val uploadResult = Gson().fromJson(responseBody, com.google.gson.JsonObject::class.java)
-                    if (uploadResult?.get("success")?.asBoolean == true) {
-                        val cloudSongId = uploadResult.getAsJsonObject("item")?.get("id")?.asString
-                        if (cloudSongId != null) cloudIdMap[item.id] = cloudSongId
+                if (failedUploads.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        progressDialog.dismiss()
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("發布失敗：${failedUploads.size} 個音檔上傳失敗")
+                            .setMessage(failedUploads.joinToString("\n"))
+                            .setPositiveButton("確定", null)
+                            .show()
                     }
+                    return@launch
                 }
 
                 withContext(Dispatchers.Main) { progressText.text = "發布劇本結構..." }
@@ -1430,7 +1511,7 @@ class MainActivity : AppCompatActivity() {
                 // 建立 publish payload
                 val scenesJson = script.scenes.mapIndexed { scIdx, sc ->
                     val bgm = sc.bgmList.mapIndexed { idx, item ->
-                        val cloudId = cloudIdMap[item.id] ?: return@mapIndexed null
+                        val cloudId = cloudIdMap[item.uriString ?: item.id] ?: return@mapIndexed null
                         mapOf(
                             "song_id" to cloudId,
                             "auto_next" to item.autoNext,
@@ -1440,7 +1521,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     }.filterNotNull()
                     val sfx = sc.sfxList.mapIndexed { idx, item ->
-                        val cloudId = cloudIdMap[item.id] ?: return@mapIndexed null
+                        val cloudId = cloudIdMap[item.uriString ?: item.id] ?: return@mapIndexed null
                         mapOf(
                             "song_id" to cloudId,
                             "icon" to item.icon,
@@ -1473,13 +1554,21 @@ class MainActivity : AppCompatActivity() {
                     pubConn.errorStream?.bufferedReader()?.readText() ?: ""
                 pubConn.disconnect()
 
-                val pubResult = Gson().fromJson(pubBody, com.google.gson.JsonObject::class.java)
+                val pubElement = try {
+                    com.google.gson.JsonParser.parseString(pubBody)
+                } catch (e: Exception) {
+                    null
+                }
+                val pubResult = pubElement?.takeIf { it.isJsonObject }?.asJsonObject
                 withContext(Dispatchers.Main) {
                     progressDialog.dismiss()
                     if (pubResult?.get("success")?.asBoolean == true) {
                         showToast("✓ 發布成功：${script.name}")
+                    } else if (pubResult != null) {
+                        showToast("發布失敗：${pubResult.get("message")?.asString ?: "未知錯誤"}")
                     } else {
-                        showToast("發布失敗：${pubResult?.get("message")?.asString ?: "未知錯誤"}")
+                        val preview = pubBody.take(200)
+                        showToast("發布失敗（伺服器回應格式錯誤，HTTP $pubCode）：$preview")
                     }
                 }
             } catch (e: Exception) {
@@ -1838,11 +1927,27 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val tempZip = File(cacheDir, "wifi_import.zip")
             try {
-                // A. 下載
-                val conn = URL("http://$ipPort/transfer.zip").openConnection() as HttpURLConnection
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 120_000
-                conn.connect()
+                // A. 下載（QR 可能含多個候選位址，以逗號分隔，逐一嘗試）
+                val candidates = ipPort.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                var conn: HttpURLConnection? = null
+                for ((i, addr) in candidates.withIndex()) {
+                    withContext(Dispatchers.Main) {
+                        progressText.text = "正在連線 $addr" + if (candidates.size > 1) " (${i + 1}/${candidates.size})" else ""
+                    }
+                    val c = URL("http://$addr/transfer.zip").openConnection() as HttpURLConnection
+                    c.connectTimeout = if (candidates.size > 1) 5_000 else 10_000
+                    c.readTimeout = 120_000
+                    try {
+                        c.connect()
+                        conn = c
+                        break
+                    } catch (e: Exception) {
+                        c.disconnect()
+                    }
+                }
+                if (conn == null) throw Exception(
+                    "連不到傳送端（${candidates.joinToString()}）\n請確認兩台手機連同一個 WiFi，或接收端連上傳送端的熱點；場館公共 WiFi 常會封鎖手機互連"
+                )
                 if (conn.responseCode != 200) throw Exception("伺服器回應 ${conn.responseCode}")
                 withContext(Dispatchers.Main) { progressText.text = "正在下載..." }
                 conn.inputStream.use { input ->

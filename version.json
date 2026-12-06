@@ -1,5 +1,5 @@
 {
-  "version": "v4.6.0",
-  "url": "https://github.com/behindthelightescape-cyber/spotlight-music/releases/download/v4.6.0/app-v4.6.0-release.apk",
-  "changelog": "修正音樂音量滑桿無效的問題"
+  "version": "v4.7.0",
+  "url": "https://github.com/behindthelightescape-cyber/spotlight-music/releases/download/v4.7.0/app-v4.7.0-release.apk",
+  "changelog": "雲端發布支援大檔音樂（最大 50MB）；上傳失敗會列出原因；修正 QR Code 無線傳送連線逾時"
 }
